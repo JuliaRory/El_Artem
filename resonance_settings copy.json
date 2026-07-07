@@ -1,0 +1,58 @@
+[
+	{
+		"attributes": {
+			"activeStream": {
+				"connections": [
+					"tcp-ip://192.168.1.251:57419"
+				],
+				"metaData": {},
+				"name": "emg",
+				"serializedType": "DgA=",
+				"uid": "{e99bc860-8d1a-4d9c-a3d8-6a7c18feaf1b}"
+			},
+			"reconnect": true
+		},
+		"enabled": true,
+		"group": "default",
+		"index": 0,
+		"label": "emg",
+		"name": "emg",
+		"serialized": {
+			"desiredStream": {
+				"connections": [
+					"discover:///?stream=eeg&name=nvx136"
+				],
+				"metaData": {},
+				"name": "eeg",
+				"serializedType": "DgA="
+			}
+		},
+		"type": "Resonance::Parameters::Stream"
+	},
+	{
+		"attributes": {
+			"activeStream": {
+				"connections": [
+					"tcp-ip://100.1.1.2:60719"
+				],
+				"name": "probability",
+				"uid": "{e99bc860-8d1a-4d9c-a3d8-6a7c18feaf1b}"
+			},
+			"reconnect": true
+		},
+		"enabled": true,
+		"group": "default",
+		"index": 0,
+		"label": "probability",
+		"name": "probability",
+		"serialized": {
+			"desiredStream": {
+				"connections": [
+					"discover:///?stream=naive_probability&name=SPEED"
+				],
+				"name": "naive_probability"
+			}
+		},
+		"type": "Resonance::Parameters::Stream"
+	}
+]

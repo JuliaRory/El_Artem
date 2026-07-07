@@ -1,0 +1,8 @@
+{   
+    "stream_mode": "LSL",
+    "LSL_stream_name": "NVX136_Data", 
+    "LSL_block_size": 100, 
+    "EMG_channels": [64, 72, 67, 74],
+    "time_range_ms": 6000, 
+    "Fs": 500
+}
