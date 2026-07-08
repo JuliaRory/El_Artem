@@ -1,8 +1,86 @@
-{   
+{
+    "window": {
+        "title": "EMG monitoring",
+        "width": 1803,
+        "height": 900,
+        "icon": "./resources/icon.png"
+    },
     "stream_mode": "LSL",
-    "LSL_stream_name": "NVX136_Data", 
-    "LSL_block_size": 100, 
-    "EMG_channels": [64, 72, 67, 74],
-    "time_range_ms": 6000, 
-    "Fs": 500
+    "LSL_stream_name": "NVX136_Data",
+    "LSL_block_size": 100,
+    "resonance_driver_name": "ElectronicArtem_v2",
+    "resonance_settings_path": "resonance_settings.json",
+    "Fs": 500,
+    "time_range_ms": 6000,
+    "default_plot_title": "APB",
+    "plots_count": 4,
+    "plots": [
+        {
+            "title": "APB",
+            "channels": [
+                190,
+                66
+            ],
+            "scale_factor": 0,
+            "min_value": -2,
+            "max_value": 2
+        },
+        {
+            "title": "APB",
+            "channels": [
+                65,
+                66
+            ],
+            "scale_factor": 0,
+            "min_value": -2,
+            "max_value": 2
+        },
+        {
+            "title": "APB",
+            "channels": [
+                65,
+                66
+            ],
+            "scale_factor": 0,
+            "min_value": -2,
+            "max_value": 2
+        },
+        {
+            "title": "APB",
+            "channels": [
+                65,
+                66
+            ],
+            "scale_factor": 0,
+            "min_value": -2,
+            "max_value": 2
+        }
+    ],
+    "scale": {
+        "scale_factor": 0,
+        "scale_offset": 0,
+        "min_value": -2,
+        "max_value": 2
+    },
+    "filters": {
+        "show_raw_emg": false,
+        "show_tkeo_emg": true,
+        "notch": {
+            "enabled": true,
+            "frequency_hz": 50,
+            "width_hz": 1
+        },
+        "butterworth": {
+            "enabled": true,
+            "order": 4,
+            "lower_hz": 5,
+            "upper_hz": 150,
+            "use_lower": true,
+            "use_upper": true
+        }
+    },
+    "signal": {
+        "feedback_window_ms": 1000,
+        "time_range_clf_ms": 5000
+    }
 }

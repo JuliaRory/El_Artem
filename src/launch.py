@@ -43,17 +43,19 @@ class CallDispatcher:
 if __name__ == "__main__":
     app = QApplication(sys.argv)        # initialize qt app
     
-    with open(r"settings.json") as json_data:     # вгрузить настройки приложения
+    settings_path = os.environ.get("ARTEM_SETTINGS_PATH", "settings.json")
+    with open(settings_path) as json_data:     # вгрузить настройки приложения
         settings = json.load(json_data)
+    settings["_settings_path"] = settings_path
 
     # "stream_mode": "LSL" (if raw data from NeoRec) or "NVX" (if raw data from Resonance) or "SPEED" (if data from Resonance preprocessed in SPEED) 
     if settings['stream_mode'] in ['NVX', 'SPEED']:         # если данные приходят с Resonance
-        driver = Driver("ElectronicArtem_v2")
+        driver = Driver(settings["resonance_driver_name"])
 
         dispatcher = CallDispatcher() 
         driver.inputDataStream("data", dispatcher)          # создать входной поток
 
-        driver.loadConfig(r"resonance_settin'stream_mode'gs.json")    # вгрузить настройки резонанса с потоками
+        driver.loadConfig(settings["resonance_settings_path"])    # вгрузить настройки резонанса с потоками
     else:
         dispatcher = None                                   # если данные из NeoRec передаются через LSL
     

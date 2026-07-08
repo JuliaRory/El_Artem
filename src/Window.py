@@ -1,7 +1,26 @@
+import json
+import os
+
 import pyqtgraph as pg
-from PyQt5.QtCore import Qt, QTimer, QObject, QThread, pyqtSignal
+from PyQt5.QtCore import QTimer, QThread, pyqtSignal
 from PyQt5.QtGui import QIcon
-from PyQt5.QtWidgets import QMainWindow, QWidget, QGridLayout, QPushButton, QLabel, QSpinBox, QDoubleSpinBox, QCheckBox, QVBoxLayout
+from PyQt5.QtWidgets import (
+    QMainWindow,
+    QWidget,
+    QGridLayout,
+    QPushButton,
+    QLabel,
+    QSpinBox,
+    QDoubleSpinBox,
+    QCheckBox,
+    QVBoxLayout,
+    QGroupBox,
+    QSizePolicy,
+    QScrollArea,
+    QLineEdit,
+    QFileDialog,
+    QMessageBox,
+)
 
 
 from pylsl import StreamInlet, resolve_streams, StreamInfo, StreamOutlet, resolve_byprop
@@ -12,10 +31,9 @@ from scipy.signal import iirnotch, tf2sos, butter, sosfilt, sosfilt_zi
 
 from collections import deque
 import copy
+from math import ceil
 
 WIDTH_SET, HEIGHT_SET = 1500, 900
-INTERVAL = 100
-extra_samples = 25
 
 # === Генератор LSL-потока ===
 class LSLGenerator(QThread):
@@ -153,21 +171,27 @@ class MainWindow(QMainWindow):
 class ArtemMainWindow(QWidget):
     def __init__(self, dispatcher=None, settings=None):
         super().__init__()
-        self.setWindowTitle("Electronic Artem -- Quasi Exo edition")
-        self.setWindowIcon(QIcon(r"./resources/icon.png"))
-
         if settings is None:
             raise Exception("No settings are provided.")
         self.params = settings
+        self.settings_path = os.path.abspath(self.params.get("_settings_path", "settings.json"))
+        self._suppress_auto_save = False
+        self.auto_save_timer = QTimer(self)
+        self.auto_save_timer.setSingleShot(True)
+        self.auto_save_timer.timeout.connect(self.save_last_settings)
+        self.refresh_state_from_params()
 
-        
+        self.setWindowTitle(self.window_settings.get("title", "EMG monitoring"))
+        self.setWindowIcon(QIcon(self.window_settings.get("icon", r"./resources/icon.png")))
+        self.apply_style()
+
         if dispatcher is not None:              # RESONANCE STREAM
             self.dispatcher = dispatcher
-            self.dispatcher[0].set_callback(self.get_data_nvx)                      # функция-обработчик входящего потока: активируется при получении новых данных
+            if isinstance(self.dispatcher, (list, tuple)):
+                self.dispatcher[0].set_callback(self.get_data_nvx)
+            else:
+                self.dispatcher.set_callback(self.get_data_nvx)
         elif settings["stream_mode"] == 'LSL':  # NEOREC STREAM
-            self.receiver = LSLReceiver(stream_name=settings["LSL_stream_name"])    # Приёмник потока с LSL
-            self.receiver.new_sample.connect(self.get_data_lsl)                     # Функция-обработчик входящего потока: активируется при получении новых данных
-            self.receiver.start()
             self.data = []         # list для накопления сэмплов
 
         self.t1 = time.perf_counter()
@@ -184,139 +208,512 @@ class ArtemMainWindow(QWidget):
         # self.opacity_effect.setOpacity(0.7)
         # self.setGraphicsEffect(self.opacity_effect) 
 
-        
-
-        self.max_value, self.min_value = 2, -2
-        self.scale_offset, self.scale_factor = 0, 0
-        self.time_range_emg = self.params["time_range_ms"]
-        self.time_range_clf = 5000
-        self.notch_fr, self.notch_width = 50, 1
-        self.butter_order = 4
-        self.butter_lower_fr, self.butter_upper_fr = 5, 150
-
-        self.thr = 0.001
-        self.proba_thr = 0.5
-        self.fb_window = 1000
-
-        self.extra_samples = 500
-
-        maxlen = int(self.params["time_range_ms"] * self.params["Fs"] / 1000)
-        zeros = [0 for _ in range(maxlen)]
-        self.ts =  deque(range(0, self.params["time_range_ms"], int(1000/self.params["Fs"])), maxlen=maxlen)                             # стек с данными таймстемпов
-        self.emg = [deque(zeros, maxlen=maxlen), deque(zeros, maxlen=maxlen)]     # стеки с данными EMG
+        self.reset_runtime_buffers(fill_zeros=True)
 
         self.timestamp = 0
         
-        self.resize(WIDTH_SET, HEIGHT_SET)
+        self.resize(self.window_settings.get("width", WIDTH_SET), self.window_settings.get("height", HEIGHT_SET))
         self.show_window()
+        if settings["stream_mode"] == 'LSL':
+            self.start_lsl_receiver()
         
+
+    def refresh_state_from_params(self):
+        self.window_settings = self.params.get("window", {})
+        self.params["Fs"] = max(1, int(self.params.get("Fs", 500)))
+        self.params["time_range_ms"] = int(self.params.get("time_range_ms", 6000))
+        self.params["LSL_stream_name"] = str(self.params.get("LSL_stream_name", "NVX136_Data")).strip() or "NVX136_Data"
+        self.plot_settings = self._prepare_plot_settings()
+        self.plot_count = len(self.plot_settings)
+
+        scale_defaults = self.params.get("scale", {})
+        self.max_value = scale_defaults.get("max_value", 2)
+        self.min_value = scale_defaults.get("min_value", -2)
+        self.scale_offset = scale_defaults.get("scale_offset", 0)
+        self.scale_factor = scale_defaults.get("scale_factor", 0)
+        self.time_range_emg = self.params["time_range_ms"]
+        signal_settings = self.params.get("signal", {})
+        filter_settings = self.params.get("filters", {})
+        notch_settings = filter_settings.get("notch", {})
+        butter_settings = filter_settings.get("butterworth", {})
+
+        self.time_range_clf = signal_settings.get("time_range_clf_ms", 5000)
+        self.notch_fr = max(0, int(notch_settings.get("frequency_hz", 50)))
+        self.notch_width = max(1, int(notch_settings.get("width_hz", 1)))
+        self.butter_order = max(0, int(butter_settings.get("order", 4)))
+        self.butter_lower_fr = max(0, int(butter_settings.get("lower_hz", 5)))
+        self.butter_upper_fr = max(0, int(butter_settings.get("upper_hz", 150)))
+
+        self.show_raw_emg = filter_settings.get("show_raw_emg", False)
+        self.show_tkeo_emg = filter_settings.get("show_tkeo_emg", True)
+        self.use_notch = notch_settings.get("enabled", True)
+        self.use_butter = butter_settings.get("enabled", True)
+        self.use_butter_lower = butter_settings.get("use_lower", True)
+        self.use_butter_upper = butter_settings.get("use_upper", True)
+
+
+    def reset_runtime_buffers(self, fill_zeros=False):
+        self.ts_step_ms = max(1, int(1000 / self.params["Fs"]))
+        maxlen = int(self.params["time_range_ms"] * self.params["Fs"] / 1000)
+        self.reset_plot_buffers(maxlen=maxlen, fill_zeros=fill_zeros)
+
+
+    def start_lsl_receiver(self):
+        if self.params.get("stream_mode") != "LSL":
+            return
+        self.receiver = LSLReceiver(stream_name=self.params["LSL_stream_name"])
+        self.receiver.new_sample.connect(self.get_data_lsl)
+        self.receiver.start()
+
+
+    def stop_lsl_receiver(self):
+        if hasattr(self, "receiver") and self.receiver is not None:
+            self.receiver.stop()
+            self.receiver = None
+
+
+    def restart_lsl_receiver(self):
+        if self.params.get("stream_mode") != "LSL":
+            return
+        self.stop_lsl_receiver()
+        if hasattr(self, "data"):
+            self.data = []
+        self.start_lsl_receiver()
+
+
+    def _prepare_plot_settings(self):
+        raw_plots = self.params.get("plots", [])
+        legacy_channels = self.params.get("EMG_channels", [])
+        requested_count = self.params.get("plots_count", len(raw_plots) or max(1, len(legacy_channels) // 2) or 2)
+        requested_count = max(1, min(10, int(requested_count)))
+
+        prepared = []
+        for i in range(requested_count):
+            raw_plot = raw_plots[i] if i < len(raw_plots) else {}
+            legacy_pair = legacy_channels[2 * i: 2 * i + 2]
+            channels = raw_plot.get("channels", legacy_pair if len(legacy_pair) == 2 else [65, 66])
+            if len(channels) != 2:
+                channels = [65, 66]
+
+            prepared.append({
+                "title": raw_plot.get("title", self.params.get("default_plot_title", "APB")),
+                "channels": [int(channels[0]), int(channels[1])],
+                "scale_factor": int(raw_plot.get("scale_factor", self.params.get("scale", {}).get("scale_factor", 0))),
+                "min_value": raw_plot.get("min_value", self.params.get("scale", {}).get("min_value", -2)),
+                "max_value": raw_plot.get("max_value", self.params.get("scale", {}).get("max_value", 2)),
+            })
+        return prepared
+
+
+    def default_plot_settings(self, index):
+        scale_defaults = self.params.get("scale", {})
+        return {
+            "title": self.params.get("default_plot_title", "APB"),
+            "channels": [65, 66],
+            "scale_factor": int(scale_defaults.get("scale_factor", 0)),
+            "min_value": scale_defaults.get("min_value", -2),
+            "max_value": scale_defaults.get("max_value", 2),
+        }
+
+
+    def sync_plot_params(self):
+        self.params["plots_count"] = self.plot_count
+        self.params["plots"] = self.plot_settings
+
+
+    def collect_current_settings(self):
+        self.sync_plot_params()
+        self.params["Fs"] = max(1, int(self.params.get("Fs", 500)))
+        self.params["time_range_ms"] = int(self.time_range_emg)
+        if hasattr(self, "edit_lsl_stream_name"):
+            value = self.edit_lsl_stream_name.text().strip()
+            self.params["LSL_stream_name"] = value or self.params["LSL_stream_name"]
+
+        self.params.setdefault("window", {})
+        self.params["window"]["width"] = self.width()
+        self.params["window"]["height"] = self.height()
+
+        self.params["filters"] = {
+            "show_raw_emg": self.check_box_show_emg.isChecked() if hasattr(self, "check_box_show_emg") else self.show_raw_emg,
+            "show_tkeo_emg": self.check_box_show_tkeo_emg.isChecked() if hasattr(self, "check_box_show_tkeo_emg") else self.show_tkeo_emg,
+            "notch": {
+                "enabled": self.check_box_notch.isChecked() if hasattr(self, "check_box_notch") else self.use_notch,
+                "frequency_hz": int(self.notch_fr),
+                "width_hz": int(self.notch_width),
+            },
+            "butterworth": {
+                "enabled": self.check_box_butter.isChecked() if hasattr(self, "check_box_butter") else self.use_butter,
+                "order": int(self.butter_order),
+                "lower_hz": int(self.butter_lower_fr),
+                "upper_hz": int(self.butter_upper_fr),
+                "use_lower": self.check_box_lower_fr.isChecked() if hasattr(self, "check_box_lower_fr") else self.use_butter_lower,
+                "use_upper": self.check_box_upper_fr.isChecked() if hasattr(self, "check_box_upper_fr") else self.use_butter_upper,
+            },
+        }
+
+        signal_settings = self.params.setdefault("signal", {})
+        for obsolete_key in ("threshold", "probability_threshold", "extra_samples", "offline_interval_ms"):
+            signal_settings.pop(obsolete_key, None)
+
+
+    def schedule_save_settings(self):
+        if self._suppress_auto_save:
+            return
+        self.collect_current_settings()
+        self.auto_save_timer.start(500)
+
+
+    def settings_for_json(self):
+        self.collect_current_settings()
+        settings = copy.deepcopy(self.params)
+        settings.pop("_settings_path", None)
+        return settings
+
+
+    def save_settings_to_path(self, path, show_errors=True):
+        try:
+            with open(path, "w", encoding="utf-8") as settings_file:
+                json.dump(self.settings_for_json(), settings_file, ensure_ascii=False, indent=4)
+                settings_file.write("\n")
+            return True
+        except OSError as error:
+            if show_errors:
+                QMessageBox.warning(self, "Settings", f"Could not save settings:\n{error}")
+            return False
+
+
+    def save_last_settings(self):
+        self.save_settings_to_path(self.settings_path, show_errors=False)
+
+
+    def save_settings_clicked(self):
+        self.auto_save_timer.stop()
+        if self.save_settings_to_path(self.settings_path):
+            QMessageBox.information(self, "Settings", "Settings saved.")
+
+
+    def save_settings_as_clicked(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Save settings", self.settings_path, "JSON files (*.json);;All files (*)")
+        if not path:
+            return
+        self.settings_path = os.path.abspath(path)
+        self.params["_settings_path"] = self.settings_path
+        self.auto_save_timer.stop()
+        if self.save_settings_to_path(self.settings_path):
+            QMessageBox.information(self, "Settings", "Settings saved.")
+
+
+    def load_settings_clicked(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Load settings", self.settings_path, "JSON files (*.json);;All files (*)")
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as settings_file:
+                settings = json.load(settings_file)
+        except (OSError, json.JSONDecodeError) as error:
+            QMessageBox.warning(self, "Settings", f"Could not load settings:\n{error}")
+            return
+
+        self.apply_loaded_settings(settings, path)
+        QMessageBox.information(self, "Settings", "Settings loaded.")
+
+
+    def apply_loaded_settings(self, settings, path):
+        self._suppress_auto_save = True
+        self.auto_save_timer.stop()
+        self.stop_lsl_receiver()
+        self.params = settings
+        self.settings_path = os.path.abspath(path)
+        self.params["_settings_path"] = self.settings_path
+        self.refresh_state_from_params()
+        self.setWindowTitle(self.window_settings.get("title", "EMG monitoring"))
+        self.setWindowIcon(QIcon(self.window_settings.get("icon", r"./resources/icon.png")))
+        self.resize(self.window_settings.get("width", WIDTH_SET), self.window_settings.get("height", HEIGHT_SET))
+        self.reset_runtime_buffers(fill_zeros=True)
+        self.timestamp = 0
+        if hasattr(self, "data"):
+            self.data = []
+
+        self.create_app_settings()
+        self.create_scale_settings()
+        self.create_filter_settings()
+        self.populate_settings_panel()
+        self.create_filters()
+        self.create_emg_graphs()
+        self.populate_plots_layout()
+        if self.params.get("stream_mode") == "LSL":
+            self.start_lsl_receiver()
+        self._suppress_auto_save = False
+
+
+    def resize_plot_settings(self, count):
+        count = max(1, min(10, int(count)))
+        while len(self.plot_settings) < count:
+            self.plot_settings.append(self.default_plot_settings(len(self.plot_settings)))
+        if len(self.plot_settings) > count:
+            self.plot_settings = self.plot_settings[:count]
+        self.plot_count = count
+        self.sync_plot_params()
+
+
+    def reset_plot_buffers(self, maxlen=None, fill_zeros=False):
+        if maxlen is None:
+            maxlen = int(self.time_range_emg * self.params["Fs"] / 1000)
+        values_count = maxlen if fill_zeros else 0
+        zeros = [0 for _ in range(values_count)]
+        self.ts = deque(range(0, int(self.time_range_emg), self.ts_step_ms), maxlen=maxlen) if fill_zeros else deque(maxlen=maxlen)
+        self.emg = [deque(zeros, maxlen=maxlen) for _ in range(self.plot_count)]
+
+
+    def clear_layout(self, layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            child_layout = item.layout()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+            elif child_layout is not None:
+                self.clear_layout(child_layout)
+
+
+    def get_plot_grid(self):
+        if self.plot_count <= 3:
+            return 1, self.plot_count
+        return 2, ceil(self.plot_count / 2)
+
+
+    def get_plot_minimum_size(self):
+        if self.plot_count == 1:
+            return 820, 620
+        if self.plot_count <= 3:
+            return 360, 560
+        if self.plot_count <= 6:
+            return 300, 310
+        return 220, 260
+
+
+    def apply_style(self):
+        self.setStyleSheet("""
+            QWidget {
+                background: #f4f7fb;
+                color: #17212b;
+                font-family: Segoe UI, Arial, sans-serif;
+                font-size: 10pt;
+            }
+            QWidget#SettingsPanel {
+                background: #ffffff;
+                border: 1px solid #dce3eb;
+                border-radius: 8px;
+            }
+            QGroupBox {
+                background: #ffffff;
+                border: 1px solid #dce3eb;
+                border-radius: 8px;
+                margin-top: 18px;
+                padding: 12px 10px 10px 10px;
+                font-weight: 600;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 12px;
+                padding: 0 4px;
+                color: #425466;
+            }
+            QLabel {
+                background: transparent;
+            }
+            QCheckBox {
+                background: transparent;
+                spacing: 6px;
+            }
+            QSpinBox, QDoubleSpinBox {
+                background: #ffffff;
+                border: 1px solid #cfd8e3;
+                border-radius: 6px;
+                padding: 3px 6px;
+                min-height: 24px;
+            }
+            QLineEdit {
+                background: #ffffff;
+                border: 1px solid #cfd8e3;
+                border-radius: 6px;
+                padding: 3px 6px;
+                min-height: 24px;
+            }
+            QScrollArea {
+                border: 0;
+                background: transparent;
+            }
+        """)
+
 
     def show_window(self):
         layout = QGridLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setHorizontalSpacing(12)
+        layout.setVerticalSpacing(12)
 
         self.current_size = 0
         self.current_emg_timestamp = 0
         self.counter = 0
 
+        self.create_app_settings()
         self.create_scale_settings()    # создать блок с настройками масштабирования    --> self.box_scale_settings
         self.create_filter_settings()   # создать блок с настройками фильтрации         --> self.box_filter_settings
-        self.create_sensor_emg()        # создать блок с сенсором миограммы             --> self.box_sensor
 
         self.create_filters()
         self.create_emg_graphs()        # создать блок с графиками миограммы            --> self.plot_emg_graph
 
-        settings_box = QWidget() # create box with settings
-        # self.left_column.setStyleSheet('QWidget {background: white; }')
-        settings_layout = QGridLayout(settings_box)
-        self.check_box_mode = self.check_box(False, 'offline mode')
-        self.check_box_mode.clicked.connect(self.change_mode)
-        settings_layout.addWidget(self.check_box_mode, 0, 0, 1, 1)
-        settings_layout.addWidget(self.box_scale_settings, 1, 0, 1, 1, Qt.AlignCenter)
-        settings_layout.addWidget(self.box_filter_settings, 2, 0, 2, 1, Qt.AlignCenter)
+        self.settings_box = QWidget()
+        self.settings_box.setObjectName("SettingsPanel")
+        self.settings_layout = QVBoxLayout(self.settings_box)
+        self.settings_layout.setContentsMargins(12, 12, 12, 12)
+        self.settings_layout.setSpacing(10)
+        self.populate_settings_panel()
 
-        # left column
-        layout.addWidget(settings_box, 0, 0, 7, 1, Qt.AlignCenter)
-        # center column 
-        layout.addWidget(self.box_sensor, 3, 1, 4, 1, Qt.AlignCenter)
-        # right column
-        layout.addWidget(self.plots[0], 0, 2, 3, 2, Qt.AlignCenter)
-        layout.addWidget(self.plots[1], 3, 2, 4, 2, Qt.AlignCenter)
+        settings_scroll = QScrollArea()
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setWidget(self.settings_box)
+        settings_scroll.setMinimumWidth(430)
+
+        self.plots_area = QWidget()
+        self.plots_layout = QGridLayout(self.plots_area)
+        self.plots_layout.setContentsMargins(0, 0, 0, 0)
+        self.plots_layout.setHorizontalSpacing(10)
+        self.plots_layout.setVerticalSpacing(10)
+        self.populate_plots_layout()
+
+        layout.addWidget(settings_scroll, 0, 0)
+        layout.addWidget(self.plots_area, 0, 1)
+        layout.setColumnStretch(0, 0)
+        layout.setColumnStretch(1, 1)
         
         self.show()
 
 
-    def create_sensor_emg(self):
-        self.box_sensor = QWidget()
-        #self.box_sensor.setStyleSheet("QWidget""{""background : white;""}")
+    def populate_settings_panel(self):
+        self.clear_layout(self.settings_layout)
+        self.settings_layout.addWidget(self.box_app_settings)
+        self.settings_layout.addWidget(self.box_scale_settings)
+        self.settings_layout.addWidget(self.box_filter_settings)
+        self.settings_layout.addStretch(1)
+
+
+    def create_app_settings(self):
+        self.box_app_settings = QGroupBox("Settings")
         layout = QGridLayout()
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setHorizontalSpacing(8)
+        layout.setVerticalSpacing(6)
 
-        label_threshold = QLabel('EMG threshold', self)
-        spin_box_threshold = self.spin_box(0, 100, self.thr, data_type='float', step=0.0001)
-        #spin_box_threshold.valueChanged[float].connect(self.set_threshold)
+        label_lsl_stream = QLabel("LSL stream", self)
+        self.edit_lsl_stream_name = QLineEdit(self.params["LSL_stream_name"], self)
+        self.edit_lsl_stream_name.textChanged[str].connect(self.set_lsl_stream_name)
+        self.edit_lsl_stream_name.editingFinished.connect(self.finish_lsl_stream_name_edit)
 
-        self.emg_sensor = QPushButton(self, text='GOOD')
-        self.emg_sensor.setDisabled(True)
-        self.emg_sensor.setStyleSheet('QPushButton {background-color: "green"; color: rgb(255, 255, 255)}')
+        label_fs = QLabel("Sampling", self)
+        self.spin_box_fs = self.spin_box(1, 100000, self.params["Fs"])
+        self.spin_box_fs.setSuffix(" Hz")
+        self.spin_box_fs.valueChanged[int].connect(self.set_sampling_frequency)
 
-        layout.addWidget(label_threshold, 0, 0)
-        layout.addWidget(spin_box_threshold, 0, 1)
-        layout.addWidget(self.emg_sensor, 1, 0, 1, 2, Qt.AlignCenter)
-        self.box_sensor.setLayout(layout)
+        button_save = QPushButton("Save", self)
+        button_save.clicked.connect(self.save_settings_clicked)
+        button_save_as = QPushButton("Save As...", self)
+        button_save_as.clicked.connect(self.save_settings_as_clicked)
+        button_load = QPushButton("Load...", self)
+        button_load.clicked.connect(self.load_settings_clicked)
+
+        layout.addWidget(label_lsl_stream, 0, 0)
+        layout.addWidget(self.edit_lsl_stream_name, 0, 1, 1, 2)
+        layout.addWidget(label_fs, 1, 0)
+        layout.addWidget(self.spin_box_fs, 1, 1, 1, 2)
+        layout.addWidget(button_save, 2, 0)
+        layout.addWidget(button_save_as, 2, 1)
+        layout.addWidget(button_load, 2, 2)
+        self.box_app_settings.setLayout(layout)
+
+    def populate_plots_layout(self):
+        self.clear_layout(self.plots_layout)
+        rows, columns = self.get_plot_grid()
+        for column in range(10):
+            self.plots_layout.setColumnStretch(column, 0)
+        for row in range(2):
+            self.plots_layout.setRowStretch(row, 0)
+        for i, plot in enumerate(self.plots):
+            row = 0 if self.plot_count <= 3 else i // columns
+            column = i if self.plot_count <= 3 else i % columns
+            self.plots_layout.addWidget(plot, row, column)
+        for column in range(columns):
+            self.plots_layout.setColumnStretch(column, 1)
+        for row in range(rows):
+            self.plots_layout.setRowStretch(row, 1)
 
 
-    def check_signal_amplitude(self):
-        amp_value = max(self.emg_tkeo[self.extra_samples:])
-
-        current_color = 'red' if amp_value >= self.thr else 'green'
-        current_text = 'BAD' if amp_value >= self.thr else 'GOOD'
-        self.emg_sensor.setStyleSheet('QPushButton {background-color:' + current_color + '; color: rgb(255, 255, 255)}')
-        self.emg_sensor.setText(current_text)
-
+    def rebuild_plots(self, reset_buffers=True):
+        if reset_buffers:
+            self.reset_plot_buffers(fill_zeros=True)
+            self.timestamp = 0
+        self.create_filters()
+        self.create_emg_graphs()
+        self.populate_plots_layout()
 
     def create_emg_graphs(self):
         # EMG/TKEO(EMG) vs time plot
-        titles = ["LEFT", "RIGHT"]
+        titles = [plot_config["title"] for plot_config in self.plot_settings]
         if self.check_box_show_tkeo_emg.isChecked():        # если показывать TKEO
             titles = [t + ': TKEO' for t in titles] 
-        scale_factor = 10 ** self.scale_factor              # self.scale_factor - это степень (например -5), принятая из настроек
-        pen = pg.mkPen(color=(255, 255, 255))               # set white color for a curve 
-        max_width, max_height = 900, 400 
+        pen = pg.mkPen(color=(255, 255, 255), width=1.4)               # set white color for a curve 
+        min_width, min_height = self.get_plot_minimum_size()
 
-        self.plots = [pg.PlotWidget(), pg.PlotWidget()]     # list с виджетами для графиков миограмм
+        self.plots = [pg.PlotWidget() for _ in range(self.plot_count)]     # list с виджетами для графиков миограмм
         self.lines = []                                     # list для сохранения кривых
         for i, plot in enumerate(self.plots):
+            plot_config = self.plot_settings[i]
+            scale_factor = 10 ** plot_config["scale_factor"]
 
-            plot.setMinimumSize(max_width, max_height)
-            plot.setBackground("k")  # set black color for a background
+            plot.setMinimumSize(min_width, min_height)
+            plot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            plot.setBackground("#111820")  # set black color for a background
 
-            line = plot.plot(y=self.emg[0], x=self.ts)    # отображение "ничего" на месте сигнала миограммы
+            line = plot.plot(y=self.emg[i], x=self.ts, pen=pen)    # отображение "ничего" на месте сигнала миограммы
             self.lines.append(line)
              
-            plot.setTitle(titles[i])
+            plot.setTitle(titles[i], color="#edf2f7", size="11pt")
             # self.plot_graph.setLabel("left", "Voltage (mV)")
-            plot.setLabel("bottom", "Time (ms)")
-            plot.showGrid(x=True, y=True)
-            plot.setYRange(self.min_value * scale_factor, self.max_value * scale_factor)
+            plot.setLabel("bottom", "Time (ms)", color="#cbd5e1")
+            plot.setLabel("left", "mV", color="#cbd5e1")
+            plot.showGrid(x=True, y=True, alpha=0.22)
+            plot.getAxis("bottom").setPen(pg.mkPen("#7b8794"))
+            plot.getAxis("left").setPen(pg.mkPen("#7b8794"))
+            plot.getAxis("bottom").setTextPen(pg.mkPen("#cbd5e1"))
+            plot.getAxis("left").setTextPen(pg.mkPen("#cbd5e1"))
+            plot.setYRange(plot_config["min_value"] * scale_factor, plot_config["max_value"] * scale_factor)
 
     def create_filters(self):
-        n_ch = len(self.params["EMG_channels"]) // 2
+        n_ch = self.plot_count
+        fs = self.params["Fs"]
+        nyquist = fs / 2
         # 50 Hz Notch filter
         
-        Q = self.notch_fr / self.notch_width
-        b_notch, a_notch = iirnotch(self.notch_fr, Q, fs=1000)
-        self.sos_notch = tf2sos(b_notch, a_notch)
-        zi_base = sosfilt_zi(self.sos_notch)
-        self.zi_notch = tile(zi_base[:, :, newaxis], (1, 1, n_ch))
+        self.sos_notch = None
+        self.zi_notch = None
+        if 0 < self.notch_fr < nyquist and self.notch_width > 0:
+            Q = self.notch_fr / self.notch_width
+            b_notch, a_notch = iirnotch(self.notch_fr, Q, fs=fs)
+            self.sos_notch = tf2sos(b_notch, a_notch)
+            zi_base = sosfilt_zi(self.sos_notch)
+            self.zi_notch = tile(zi_base[:, :, newaxis], (1, 1, n_ch))
             
         # butterworth filter
         
         lower_fr, upper_fr = None, None
         butter_type = None
-        if self.check_box_lower_fr.isChecked():
+        if self.check_box_lower_fr.isChecked() and 0 < self.butter_lower_fr < nyquist:
             lower_fr = self.butter_lower_fr
-        if self.check_box_upper_fr.isChecked():
+        if self.check_box_upper_fr.isChecked() and 0 < self.butter_upper_fr < nyquist:
             upper_fr = self.butter_upper_fr
-        if lower_fr is not None and upper_fr is not None:
+        if lower_fr is not None and upper_fr is not None and lower_fr < upper_fr:
             butter_type='bandpass'
             freqs = [lower_fr, upper_fr]
         elif lower_fr is None and upper_fr is not None:
@@ -325,48 +722,56 @@ class ArtemMainWindow(QWidget):
         elif lower_fr is not None and upper_fr is None:
             butter_type='highpass'
             freqs=lower_fr
+        self.sos_butter = None
+        self.zi_butter = None
         if butter_type is not None:
-            self.sos_butter = butter(N=self.butter_order, Wn=freqs, btype=butter_type, output='sos', fs=1000)
+            self.sos_butter = butter(N=self.butter_order, Wn=freqs, btype=butter_type, output='sos', fs=fs)
             zi_base = sosfilt_zi(self.sos_butter)
             self.zi_butter = tile(zi_base[:, :, newaxis], (1, 1, n_ch))
     
     def get_data_nvx(self, msg, ts):     # get data from nvx or speed
         emg = msg
         if self.params["stream_mode"] == "NVX":
-            raw_emg_ch = self.params["EMG_channels"]        # emg_channels : list of channels, e.g. [64, 65, 66, 67]
+            raw_emg_ch = [plot_config["channels"] for plot_config in self.plot_settings]        # emg_channels : list of channel pairs
             
-            emg_ch = [[ch, ch+1] for ch in raw_emg_ch[::2]] # pairs of electrodes (one or two), eg [[64, 65], [66, 67]]
+            emg_ch = raw_emg_ch # pairs of electrodes, eg [[64, 65], [66, 67]]
 
-            emg = array([diff(msg[:, ch], axis=1).squeeze() * 1000 for ch in emg_ch]).round(3)   # взять только каналы с ЭМГ и посчитать их разницу --> np.array [n_samples, n_emg_ch]
+            emg = array([diff(msg[:, ch], axis=1).squeeze() * 1000 for ch in emg_ch]).T.round(3)   # взять только каналы с ЭМГ и посчитать их разницу --> np.array [n_samples, n_emg_ch]
         
         self.process_data(emg)  # вызвать функцию для обработки данных
     
     def get_data_lsl(self, sample):
         # sample: list of samples, size = n_channels
-        raw_emg_ch = self.params["EMG_channels"]            # EMG_channels : list of channels, e.g. [64, 65, 66, 67]
+        raw_emg_ch = [plot_config["channels"] for plot_config in self.plot_settings]            # EMG channel pairs
         #print(raw_emg_ch)
         #emg_ch = [[ch, ch+1] for ch in raw_emg_ch[::2]]     # pairs of electrodes (one or two), eg [[64, 65], [66, 67]]
-        emg_ch = [[raw_emg_ch[0], raw_emg_ch[1]], [raw_emg_ch[2], raw_emg_ch[3]]]
-        self.data.append([array(sample)[0].squeeze() *1000 for ch1_ch2 in emg_ch])
+        emg_ch = raw_emg_ch
+        sample = array(sample)
+        self.data.append([diff(sample[ch1_ch2]).squeeze() * 1000 for ch1_ch2 in emg_ch])
         # self.data.append([diff(array(sample)[ch1_ch2]).squeeze() *1000 for ch1_ch2 in emg_ch])
-        if len(self.data) == self.params["LSL_block_size"]:     # если набралось нужное количество сэмплов
+        if len(self.data) >= self.params["LSL_block_size"]:     # если набралось нужное количество сэмплов
             # print(f"update plots (new epoch): {time.perf_counter() - self.t1:.6f} сек")
             # self.t1 = time.perf_counter()
             self.process_data(array(self.data).round(3))        # вызвать функцию для обработки данных
             self.data = []                                      # очистить стек с данными
 
     def TKEO(self, x):
+        if x.shape[0] < 3:
+            return x
         tkeo = x[1:-1]**2 - x[:-2] * x[2:]
         return vstack([tkeo[0], tkeo, tkeo[-1]])   # добавление крайних соседей для сохранения длины
             
     def process_data(self, emg):
         # emg --> np.array [n_samples, n_emg_ch]
+        emg = array(emg)
+        if emg.ndim == 1:
+            emg = emg.reshape(-1, 1)
 
         # filtering                                        -- optional (for NVX or NeoRec data)
-        if self.check_box_notch.isChecked():                  # 50 Hz Notch filter
+        if self.check_box_notch.isChecked() and self.sos_notch is not None:                  # 50 Hz Notch filter
             emg, self.zi_notch = sosfilt(self.sos_notch, emg, axis=0, zi=self.zi_notch)
         
-        if self.check_box_butter.isChecked():                 # bandpass (/highpass/lowpass) butterworth filter
+        if self.check_box_butter.isChecked() and self.sos_butter is not None:                 # bandpass (/highpass/lowpass) butterworth filter
             emg, self.zi_butter = sosfilt(self.sos_butter, emg, axis=0, zi=self.zi_butter)
 
         if self.check_box_show_tkeo_emg.isChecked():          # calculate TKEO
@@ -374,140 +779,122 @@ class ArtemMainWindow(QWidget):
 
         # update data
         time = int(emg.shape[0] * 1000 / self.params["Fs"])
-        self.ts.extend(arange(self.timestamp, self.timestamp + time, 1000//self.params["Fs"]))
+        self.ts.extend(arange(self.timestamp, self.timestamp + time, self.ts_step_ms))
         
         self.timestamp += time
-        for i in range(emg.shape[1]):
+        for i in range(min(emg.shape[1], len(self.lines))):
             self.emg[i].extend(emg[:, i])
             self.lines[i].setData(y=self.emg[i], x=self.ts)
             
 
     def create_scale_settings(self):
-        self.box_scale_settings = QWidget()
-        # self.box_scale_settings.setStyleSheet("QWidget""{""background : white;""}")
-        layout = QGridLayout()
+        self.box_scale_settings = QGroupBox("Plots")
+        self.scale_settings_layout = QGridLayout()
+        self.scale_settings_layout.setHorizontalSpacing(8)
+        self.scale_settings_layout.setVerticalSpacing(6)
+        self.box_scale_settings.setLayout(self.scale_settings_layout)
+        self.populate_plot_settings_controls()
 
-        # scale factor
-        label_scale_factor = QLabel('scale factor', self)
 
-        box_scale_factor = QWidget()
-        layout_scale_factor = QGridLayout()
-        label_1e = QLabel('1E', self)
-        spin_box_scale_factor = self.spin_box(-20, 20, self.scale_factor)
-        spin_box_scale_factor.valueChanged[int].connect(self.set_scale_factor)
-        layout_scale_factor.addWidget(label_1e, 0, 0, 1, 1)
-        layout_scale_factor.addWidget(spin_box_scale_factor, 0, 1, 1, 2)
-        box_scale_factor.setLayout(layout_scale_factor)
+    def populate_plot_settings_controls(self):
+        self.clear_layout(self.scale_settings_layout)
 
-        # maximum value
-        label_max_value = QLabel('maximum value', self)
-        spin_box_max_value = self.spin_box(-100, 100, self.max_value)
-        spin_box_max_value.valueChanged[int].connect(self.set_max_value)
+        label_count = QLabel("Graphs", self)
+        count_box = self.spin_box(1, 10, self.plot_count)
+        count_box.valueChanged[int].connect(self.set_plot_count)
+        self.scale_settings_layout.addWidget(label_count, 0, 0)
+        self.scale_settings_layout.addWidget(count_box, 0, 1)
 
-        # minimum value
-        label_min_value = QLabel('minimum value', self)
-        spin_box_min_value = self.spin_box(-100, 100, self.min_value)
-        spin_box_min_value.valueChanged[int].connect(self.set_min_value)
+        headers = ["#", "Name", "Ch 1", "Ch 2", "1E", "Min", "Max"]
+        for column, header in enumerate(headers):
+            self.scale_settings_layout.addWidget(QLabel(header, self), 1, column)
 
-        # scale step
-        # label_scale_step = QtWidgets.QLabel('scale step', self)
-        # spin_box_scale_step = self.spin_box(0, 100, 2)
-        # spin_box_scale_step.valueChanged[int].connect(self.set_scale_step)
+        for row, plot_config in enumerate(self.plot_settings, start=2):
+            index = row - 2
+            channels = plot_config["channels"]
 
-        # scale offset
-        label_scale_offset = QLabel('scale offset', self)
-        spin_box_scale_offset = self.spin_box(-100, 100, self.scale_offset)
-        spin_box_scale_offset.valueChanged[int].connect(self.set_scale_offset)
+            index_label = QLabel(f"{index + 1}.", self)
+            title_edit = QLineEdit(plot_config["title"], self)
+            ch1_box = self.spin_box(0, 512, channels[0])
+            ch2_box = self.spin_box(0, 512, channels[1])
+            scale_box = self.spin_box(-20, 20, plot_config["scale_factor"])
+            min_box = self.spin_box(-100, 100, plot_config["min_value"])
+            max_box = self.spin_box(-100, 100, plot_config["max_value"])
 
-        # time range
-        label_time_range_EMG = QLabel('time range EMG', self)
-        box_time_range_EMG = self.spin_box_with_unit(unit='c', min=0, max=20, value=int(self.time_range_emg // 1000), function=self.set_time_range_emg)
-        
-        label_time_range_CLF = QLabel('time range CLF', self)
-        box_time_range_CLF = self.spin_box_with_unit(unit='c', min=0, max=20, value=int(self.time_range_clf // 1000), function=self.set_time_range_clf)
+            title_edit.textChanged[str].connect(lambda value, plot_index=index: self.set_plot_title(plot_index, value))
+            ch1_box.valueChanged[int].connect(lambda value, plot_index=index: self.set_plot_channel(plot_index, 0, value))
+            ch2_box.valueChanged[int].connect(lambda value, plot_index=index: self.set_plot_channel(plot_index, 1, value))
+            scale_box.valueChanged[int].connect(lambda value, plot_index=index: self.set_plot_scale_factor(plot_index, value))
+            min_box.valueChanged[int].connect(lambda value, plot_index=index: self.set_plot_min_value(plot_index, value))
+            max_box.valueChanged[int].connect(lambda value, plot_index=index: self.set_plot_max_value(plot_index, value))
 
-        row = 0
-        layout.addWidget(label_scale_factor, row, 0)
-        layout.addWidget(box_scale_factor, row, 1)
-        layout.addWidget(label_scale_offset, row, 2)
-        layout.addWidget(spin_box_scale_offset, row, 3)
-        row += 1
-        layout.addWidget(label_max_value, row, 0)
-        layout.addWidget(spin_box_max_value, row, 1)
-        layout.addWidget(label_min_value, row, 2)
-        layout.addWidget(spin_box_min_value, row, 3)
-        row += 1
-        layout.addWidget(label_time_range_CLF, row, 0)
-        layout.addWidget(box_time_range_CLF, row, 1)
-        layout.addWidget(label_time_range_EMG, row, 2)
-        layout.addWidget(box_time_range_EMG, row, 3)
-        # row += 1
-        # layout.addWidget(label_scale_step, row, 0)
-        # layout.addWidget(spin_box_scale_step, row, 1)
-        row += 1
-        
+            self.scale_settings_layout.addWidget(index_label, row, 0)
+            self.scale_settings_layout.addWidget(title_edit, row, 1)
+            self.scale_settings_layout.addWidget(ch1_box, row, 2)
+            self.scale_settings_layout.addWidget(ch2_box, row, 3)
+            self.scale_settings_layout.addWidget(scale_box, row, 4)
+            self.scale_settings_layout.addWidget(min_box, row, 5)
+            self.scale_settings_layout.addWidget(max_box, row, 6)
 
-        self.box_scale_settings.setLayout(layout)
-    
 
     def create_filter_settings(self):
-        self.box_filter_settings = QWidget()
+        self.box_filter_settings = QGroupBox("Filters")
         # self.box_filter_settings.setStyleSheet("QWidget""{""background : white;""}")
         layout = QGridLayout()
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setHorizontalSpacing(6)
+        layout.setVerticalSpacing(4)
 
         # show tkeo and filtered emg
-        self.check_box_show_emg = self.check_box(False, 'Show EMG signal?')
-        self.check_box_show_tkeo_emg = self.check_box(True, 'Show EMG energy (TKEO)?')
+        self.check_box_show_emg = self.check_box(self.show_raw_emg, 'Raw')
+        self.check_box_show_emg.clicked.connect(self.schedule_save_settings)
+        self.check_box_show_tkeo_emg = self.check_box(self.show_tkeo_emg, 'TKEO')
         self.check_box_show_tkeo_emg.clicked.connect(self.update_plot_title)
+        self.check_box_show_tkeo_emg.clicked.connect(self.schedule_save_settings)
 
         # 5-150 Hz Butterworth bandpass filter 
-        label_butterworth = QLabel('Butterworth filter', self)
-        label_order = QLabel('order', self)
+        label_order = QLabel('Ord', self)
         spin_box_order = self.spin_box(0, 20, self.butter_order)
         spin_box_order.valueChanged[int].connect(self.set_butter_order)
-        self.check_box_butter = self.check_box(True, 'use filter?')
-        label_lower_fr = QLabel('Lower cut-off frequency', self)
-        box_lower_fr = self.spin_box_with_unit(unit='Hz', min=0, max=500, value=self.butter_lower_fr, function=self.set_butter_lower_fr)
-        self.check_box_lower_fr = self.check_box(True, 'use?')
-        label_upper_fr = QLabel('Upper cut-off frequency', self)
-        box_upper_fr = self.spin_box_with_unit(unit='Hz', min=0, max=500, value=self.butter_upper_fr, function=self.set_butter_upper_fr)
-        self.check_box_upper_fr = self.check_box(True, 'use?')
+        self.check_box_butter = self.check_box(self.use_butter, 'Butter')
+        self.check_box_butter.clicked.connect(self.on_filter_settings_changed)
+        box_lower_fr = self.spin_box(0, 500, self.butter_lower_fr)
+        box_lower_fr.setSuffix(' Hz')
+        box_lower_fr.valueChanged[int].connect(self.set_butter_lower_fr)
+        self.check_box_lower_fr = self.check_box(self.use_butter_lower, 'Low')
+        self.check_box_lower_fr.clicked.connect(self.on_filter_settings_changed)
+        box_upper_fr = self.spin_box(0, 500, self.butter_upper_fr)
+        box_upper_fr.setSuffix(' Hz')
+        box_upper_fr.valueChanged[int].connect(self.set_butter_upper_fr)
+        self.check_box_upper_fr = self.check_box(self.use_butter_upper, 'High')
+        self.check_box_upper_fr.clicked.connect(self.on_filter_settings_changed)
 
         # 50 Hz Notch filter
-        label_notch = QLabel('Notch filter', self)
-        label_notch_fr = QLabel('frequency', self)
-        box_notch_fr = self.spin_box_with_unit(unit='Hz', min=0, max=500, value=self.notch_fr, function=self.set_notch_fr)
-        self.check_box_notch = self.check_box(True, 'use?')
-        label_notch_width = QLabel('width', self)
-        box_notch_width = self.spin_box_with_unit(unit='Hz', min=0, max=500, value=self.notch_width, function=self.set_notch_width)
+        label_notch_fr = QLabel('Freq', self)
+        box_notch_fr = self.spin_box(0, 500, self.notch_fr)
+        box_notch_fr.setSuffix(' Hz')
+        box_notch_fr.valueChanged[int].connect(self.set_notch_fr)
+        self.check_box_notch = self.check_box(self.use_notch, 'Notch')
+        self.check_box_notch.clicked.connect(self.on_filter_settings_changed)
+        label_notch_width = QLabel('Width', self)
+        box_notch_width = self.spin_box(1, 500, self.notch_width)
+        box_notch_width.setSuffix(' Hz')
+        box_notch_width.valueChanged[int].connect(self.set_notch_width)
 
-        row = 0
-        layout.addWidget(self.check_box_show_emg, row, 0, 1, 3)
-        row += 1
-        layout.addWidget(self.check_box_show_tkeo_emg, row, 0, 1, 3)
-        row += 1
-        layout.addWidget(label_butterworth, row, 0, 1, 3, Qt.AlignCenter)
-        row += 1
-        layout.addWidget(label_order, row, 0)
-        layout.addWidget(spin_box_order, row, 1)
-        layout.addWidget(self.check_box_butter, row, 2)
-        row += 1
-        layout.addWidget(label_lower_fr, row, 0)
-        layout.addWidget(box_lower_fr, row, 1)
-        layout.addWidget(self.check_box_lower_fr, row, 2)
-        row += 1
-        layout.addWidget(label_upper_fr, row, 0)
-        layout.addWidget(box_upper_fr, row, 1)
-        layout.addWidget(self.check_box_upper_fr, row, 2)
-        row += 1
-        layout.addWidget(label_notch, row, 0, 1, 3, Qt.AlignCenter)
-        row += 1
-        layout.addWidget(label_notch_fr, row, 0)
-        layout.addWidget(box_notch_fr, row, 1)
-        layout.addWidget(self.check_box_notch, row, 2)
-        row += 1
-        layout.addWidget(label_notch_width, row, 0)
-        layout.addWidget(box_notch_width, row, 1)
+        layout.addWidget(self.check_box_show_emg, 0, 0)
+        layout.addWidget(self.check_box_show_tkeo_emg, 0, 1)
+        layout.addWidget(self.check_box_butter, 1, 0)
+        layout.addWidget(label_order, 1, 1)
+        layout.addWidget(spin_box_order, 1, 2)
+        layout.addWidget(self.check_box_lower_fr, 2, 0)
+        layout.addWidget(box_lower_fr, 2, 1, 1, 2)
+        layout.addWidget(self.check_box_upper_fr, 3, 0)
+        layout.addWidget(box_upper_fr, 3, 1, 1, 2)
+        layout.addWidget(self.check_box_notch, 4, 0)
+        layout.addWidget(label_notch_fr, 4, 1)
+        layout.addWidget(box_notch_fr, 4, 2)
+        layout.addWidget(label_notch_width, 5, 1)
+        layout.addWidget(box_notch_width, 5, 2)
         
         self.box_filter_settings.setLayout(layout)
 
@@ -546,11 +933,101 @@ class ArtemMainWindow(QWidget):
 
 
 
+    def set_plot_count(self, value):
+        if value == self.plot_count:
+            return
+        self.resize_plot_settings(value)
+        self.populate_plot_settings_controls()
+        self.rebuild_plots(reset_buffers=True)
+        if hasattr(self, "data"):
+            self.data = []
+        self.schedule_save_settings()
+
+
+    def set_plot_channel(self, index, channel_index, value):
+        self.plot_settings[index]["channels"][channel_index] = value
+        self.sync_plot_params()
+        if hasattr(self, "data"):
+            self.data = []
+        if index < len(self.emg):
+            maxlen = self.emg[index].maxlen
+            self.emg[index] = deque([0 for _ in range(maxlen)], maxlen=maxlen)
+            if index < len(self.lines):
+                self.lines[index].setData(y=self.emg[index], x=self.ts)
+        self.schedule_save_settings()
+
+
+    def set_plot_title(self, index, value):
+        self.plot_settings[index]["title"] = value.strip() or self.params.get("default_plot_title", "APB")
+        self.sync_plot_params()
+        self.update_plot_title()
+        self.schedule_save_settings()
+
+
+    def apply_plot_y_range(self, index):
+        plot_config = self.plot_settings[index]
+        scale_factor = 10 ** plot_config["scale_factor"]
+        self.plots[index].setYRange(plot_config["min_value"] * scale_factor, plot_config["max_value"] * scale_factor)
+
+
+    def set_plot_scale_factor(self, index, value):
+        self.plot_settings[index]["scale_factor"] = value
+        self.sync_plot_params()
+        self.apply_plot_y_range(index)
+        self.schedule_save_settings()
+
+
+    def set_plot_min_value(self, index, value):
+        self.plot_settings[index]["min_value"] = value
+        self.sync_plot_params()
+        self.apply_plot_y_range(index)
+        self.schedule_save_settings()
+
+
+    def set_plot_max_value(self, index, value):
+        self.plot_settings[index]["max_value"] = value
+        self.sync_plot_params()
+        self.apply_plot_y_range(index)
+        self.schedule_save_settings()
+
+
+    def set_sampling_frequency(self, value):
+        value = int(value)
+        if value == self.params["Fs"]:
+            return
+        self.params["Fs"] = value
+        self.reset_runtime_buffers(fill_zeros=True)
+        self.timestamp = 0
+        if hasattr(self, "data"):
+            self.data = []
+        self.rebuild_plots(reset_buffers=False)
+        self.schedule_save_settings()
+
+
+    def set_lsl_stream_name(self, value):
+        value = value.strip()
+        if not value or value == self.params["LSL_stream_name"]:
+            return
+        self.params["LSL_stream_name"] = value
+        self.schedule_save_settings()
+
+
+    def finish_lsl_stream_name_edit(self):
+        value = self.edit_lsl_stream_name.text().strip()
+        if not value:
+            self.edit_lsl_stream_name.setText(self.params["LSL_stream_name"])
+            return
+        if value != self.edit_lsl_stream_name.text():
+            self.edit_lsl_stream_name.setText(value)
+        self.restart_lsl_receiver()
+
+
     def set_max_value(self, value):
         self.max_value = value
         scale_factor = 10 ** self.scale_factor
         for plot in self.plots:
             plot.setYRange(self.min_value * scale_factor, value * scale_factor)
+        self.schedule_save_settings()
 
 
     def set_min_value(self, value):
@@ -558,17 +1035,20 @@ class ArtemMainWindow(QWidget):
         scale_factor = 10 ** self.scale_factor
         for plot in self.plots:
             plot.setYRange(value * scale_factor, self.max_value * scale_factor)
+        self.schedule_save_settings()
 
 
     def set_time_range_emg(self, value):
         self.time_range_emg = value * 1000 
         maxlen = int(value * 1000 / self.params["Fs"])
         self.ts =  deque(maxlen=maxlen)                             # стек с данными таймстемпов
-        self.emg = [deque(maxlen=maxlen), deque(maxlen=maxlen)]     # стеки с данными EMG
+        self.emg = [deque(maxlen=maxlen) for _ in range(self.plot_count)]     # стеки с данными EMG
+        self.schedule_save_settings()
 
 
     def set_time_range_clf(self, value):
         self.time_range_clf = value * 1000 
+        self.schedule_save_settings()
     
     
     def set_scale_factor(self, value):
@@ -576,52 +1056,56 @@ class ArtemMainWindow(QWidget):
         scale_factor = 10 ** value
         for plot in self.plots:
             plot.setYRange(self.min_value*scale_factor, self.max_value*scale_factor)
+        self.schedule_save_settings()
     
 
     def set_scale_offset(self, value):
         scale_factor = 10 ** self.scale_factor
         self.scale_offset = scale_factor * value
+        self.schedule_save_settings()
 
 
     def set_notch_fr(self, value):
         self.notch_fr = value
+        self.on_filter_settings_changed()
     
 
     def set_notch_width(self, value):
         self.notch_width = value
+        self.on_filter_settings_changed()
 
     
     def set_butter_order(self, value):
         self.butter_order = value
+        self.on_filter_settings_changed()
 
     
     def set_butter_lower_fr(self, value):
         self.butter_lower_fr = value
+        self.on_filter_settings_changed()
 
     
     def set_butter_upper_fr(self, value):
         self.butter_upper_fr = value
+        self.on_filter_settings_changed()
+
+
+    def on_filter_settings_changed(self):
+        self.create_filters()
+        self.schedule_save_settings()
+
+
+    def closeEvent(self, event):
+        self.auto_save_timer.stop()
+        self.save_last_settings()
+        self.stop_lsl_receiver()
+        super().closeEvent(event)
 
     
     def update_plot_title(self):
-        titles = ["LEFT", "RIGHT"]
+        titles = [plot_config["title"] for plot_config in self.plot_settings]
         if self.check_box_show_tkeo_emg.isChecked():        # если показывать TKEO
             titles = [t + ': TKEO' for t in titles] 
         for i, plot in enumerate(self.plots):
-            plot.setTitle(titles[i])
+            plot.setTitle(titles[i], color="#edf2f7", size="11pt")
     
-
-    def change_mode(self):
-        if self.check_box_mode.isChecked():
-            self.timer = QTimer()
-            self.timer.setInterval(INTERVAL)
-            self.timer.timeout.connect(self.update_emg_plot)
-            self.timer.start()
-
-            self.timer_proba = QTimer()
-            self.timer_proba.setInterval(INTERVAL)
-            self.timer_proba.timeout.connect(self.update_proba_plot)
-            self.timer_proba.start()
-        else:
-            self.timer.stop()
-            self.timer_proba.stop()
