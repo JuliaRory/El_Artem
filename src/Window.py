@@ -2,8 +2,9 @@ import json
 import os
 
 import pyqtgraph as pg
-from PyQt5.QtCore import QTimer, QThread, pyqtSignal
+from PyQt5.QtCore import QTimer, QThread, QUrl, pyqtSignal
 from PyQt5.QtGui import QIcon
+from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
 from PyQt5.QtWidgets import (
     QMainWindow,
     QWidget,
@@ -180,6 +181,8 @@ class ArtemMainWindow(QWidget):
         self.auto_save_timer.setSingleShot(True)
         self.auto_save_timer.timeout.connect(self.save_last_settings)
         self.refresh_state_from_params()
+        self.audio_player = QMediaPlayer(self)
+        self.audio_player.stateChanged.connect(self.update_audio_buttons)
 
         self.setWindowTitle(self.window_settings.get("title", "EMG monitoring"))
         self.setWindowIcon(QIcon(self.window_settings.get("icon", r"./resources/icon.png")))
@@ -236,6 +239,7 @@ class ArtemMainWindow(QWidget):
         filter_settings = self.params.get("filters", {})
         notch_settings = filter_settings.get("notch", {})
         butter_settings = filter_settings.get("butterworth", {})
+        self.sound_path = str(self.params.get("sound_path", "sound.mp3")).strip() or "sound.mp3"
 
         self.time_range_clf = signal_settings.get("time_range_clf_ms", 5000)
         self.notch_fr = max(0, int(notch_settings.get("frequency_hz", 50)))
@@ -328,6 +332,9 @@ class ArtemMainWindow(QWidget):
         if hasattr(self, "edit_lsl_stream_name"):
             value = self.edit_lsl_stream_name.text().strip()
             self.params["LSL_stream_name"] = value or self.params["LSL_stream_name"]
+        if hasattr(self, "edit_sound_path"):
+            self.sound_path = self.edit_sound_path.text().strip() or "sound.mp3"
+        self.params["sound_path"] = self.sound_path
 
         self.params.setdefault("window", {})
         self.params["window"]["width"] = self.width()
@@ -425,6 +432,7 @@ class ArtemMainWindow(QWidget):
         self.params = settings
         self.settings_path = os.path.abspath(path)
         self.params["_settings_path"] = self.settings_path
+        self.audio_player.stop()
         self.refresh_state_from_params()
         self.setWindowTitle(self.window_settings.get("title", "EMG monitoring"))
         self.setWindowIcon(QIcon(self.window_settings.get("icon", r"./resources/icon.png")))
@@ -435,6 +443,7 @@ class ArtemMainWindow(QWidget):
             self.data = []
 
         self.create_app_settings()
+        self.create_sound_settings()
         self.create_scale_settings()
         self.create_filter_settings()
         self.populate_settings_panel()
@@ -559,6 +568,7 @@ class ArtemMainWindow(QWidget):
         self.counter = 0
 
         self.create_app_settings()
+        self.create_sound_settings()
         self.create_scale_settings()    # создать блок с настройками масштабирования    --> self.box_scale_settings
         self.create_filter_settings()   # создать блок с настройками фильтрации         --> self.box_filter_settings
 
@@ -595,6 +605,7 @@ class ArtemMainWindow(QWidget):
     def populate_settings_panel(self):
         self.clear_layout(self.settings_layout)
         self.settings_layout.addWidget(self.box_app_settings)
+        self.settings_layout.addWidget(self.box_sound_settings)
         self.settings_layout.addWidget(self.box_scale_settings)
         self.settings_layout.addWidget(self.box_filter_settings)
         self.settings_layout.addStretch(1)
@@ -632,6 +643,133 @@ class ArtemMainWindow(QWidget):
         layout.addWidget(button_save_as, 2, 1)
         layout.addWidget(button_load, 2, 2)
         self.box_app_settings.setLayout(layout)
+
+
+    def create_sound_settings(self):
+        self.box_sound_settings = QGroupBox("Sound")
+        layout = QGridLayout()
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setHorizontalSpacing(8)
+        layout.setVerticalSpacing(6)
+
+        label_sound = QLabel("File", self)
+        self.edit_sound_path = QLineEdit(self.sound_path, self)
+        self.edit_sound_path.editingFinished.connect(self.finish_sound_path_edit)
+
+        button_load_sound = QPushButton("Load...", self)
+        button_load_sound.clicked.connect(self.choose_sound_file)
+
+        self.button_sound_play = QPushButton("Start", self)
+        self.button_sound_play.clicked.connect(self.play_sound)
+        self.button_sound_pause = QPushButton("Pause", self)
+        self.button_sound_pause.clicked.connect(self.pause_sound)
+        self.button_sound_stop = QPushButton("Stop", self)
+        self.button_sound_stop.clicked.connect(self.stop_sound)
+
+        self.label_sound_status = QLabel("", self)
+
+        layout.addWidget(label_sound, 0, 0)
+        layout.addWidget(self.edit_sound_path, 0, 1, 1, 2)
+        layout.addWidget(button_load_sound, 0, 3)
+        layout.addWidget(self.button_sound_play, 1, 0)
+        layout.addWidget(self.button_sound_pause, 1, 1)
+        layout.addWidget(self.button_sound_stop, 1, 2)
+        layout.addWidget(self.label_sound_status, 2, 0, 1, 4)
+        self.box_sound_settings.setLayout(layout)
+        self.load_sound_file(save=False)
+
+
+    def resolve_sound_path(self, path=None):
+        path = (path or self.sound_path or "sound.mp3").strip()
+        if os.path.isabs(path):
+            return os.path.abspath(path)
+
+        settings_dir = os.path.dirname(self.settings_path)
+        candidates = [
+            os.path.abspath(os.path.join(settings_dir, path)),
+            os.path.abspath(path),
+        ]
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                return candidate
+        return candidates[0]
+
+
+    def load_sound_file(self, save=True):
+        if hasattr(self, "edit_sound_path"):
+            self.sound_path = self.edit_sound_path.text().strip() or "sound.mp3"
+            if self.edit_sound_path.text() != self.sound_path:
+                self.edit_sound_path.setText(self.sound_path)
+        self.params["sound_path"] = self.sound_path
+
+        self.audio_player.stop()
+        resolved_path = self.resolve_sound_path()
+        if os.path.isfile(resolved_path):
+            self.audio_player.setMedia(QMediaContent(QUrl.fromLocalFile(resolved_path)))
+            if hasattr(self, "label_sound_status"):
+                self.label_sound_status.setText(f"Loaded: {os.path.basename(resolved_path)}")
+        else:
+            self.audio_player.setMedia(QMediaContent())
+            if hasattr(self, "label_sound_status"):
+                self.label_sound_status.setText(f"File not found: {resolved_path}")
+        self.update_audio_buttons()
+        if save:
+            self.schedule_save_settings()
+
+
+    def finish_sound_path_edit(self):
+        self.load_sound_file()
+
+
+    def choose_sound_file(self):
+        start_path = self.resolve_sound_path()
+        start_dir = os.path.dirname(start_path) if os.path.isdir(os.path.dirname(start_path)) else os.getcwd()
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load sound",
+            start_dir,
+            "Audio files (*.mp3 *.wav *.ogg *.flac *.m4a);;All files (*)",
+        )
+        if not path:
+            return
+        self.sound_path = os.path.abspath(path)
+        self.edit_sound_path.setText(self.sound_path)
+        self.load_sound_file()
+
+
+    def has_sound_file(self):
+        return os.path.isfile(self.resolve_sound_path())
+
+
+    def play_sound(self):
+        if hasattr(self, "edit_sound_path") and self.edit_sound_path.text().strip() != self.sound_path:
+            self.load_sound_file()
+        if not self.has_sound_file():
+            QMessageBox.warning(self, "Sound", f"Sound file was not found:\n{self.resolve_sound_path()}")
+            self.update_audio_buttons()
+            return
+        self.audio_player.play()
+
+
+    def pause_sound(self):
+        self.audio_player.pause()
+
+
+    def stop_sound(self):
+        self.audio_player.stop()
+
+
+    def update_audio_buttons(self, state=None):
+        if not all(hasattr(self, name) for name in ("button_sound_play", "button_sound_pause", "button_sound_stop")):
+            return
+        state = self.audio_player.state() if state is None else state
+        has_file = self.has_sound_file()
+        is_playing = state == QMediaPlayer.PlayingState
+        is_paused = state == QMediaPlayer.PausedState
+        self.button_sound_play.setEnabled(has_file and not is_playing)
+        self.button_sound_pause.setEnabled(has_file and is_playing)
+        self.button_sound_stop.setEnabled(has_file and (is_playing or is_paused))
+
 
     def populate_plots_layout(self):
         self.clear_layout(self.plots_layout)
@@ -1097,6 +1235,7 @@ class ArtemMainWindow(QWidget):
 
     def closeEvent(self, event):
         self.auto_save_timer.stop()
+        self.audio_player.stop()
         self.save_last_settings()
         self.stop_lsl_receiver()
         super().closeEvent(event)

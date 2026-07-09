@@ -10,6 +10,7 @@
     "LSL_block_size": 100,
     "resonance_driver_name": "ElectronicArtem_v2",
     "resonance_settings_path": "resonance_settings.json",
+    "sound_path": "C:\\Users\\hodor\\Documents\\lab-Shishkin\\projects\\El_Artem\\sound.mp3",
     "Fs": 500,
     "time_range_ms": 6000,
     "default_plot_title": "APB",

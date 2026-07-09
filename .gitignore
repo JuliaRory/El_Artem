@@ -1,3 +1,6 @@
 data/
 venv/
+.venv2/
+dist/
+build/
 
